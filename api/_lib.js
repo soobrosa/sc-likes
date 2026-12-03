@@ -386,8 +386,8 @@ export function renderPage(mixes, songs, collections = {}) {
   const collectStatus = document.getElementById('collect-status');
   const OPTS = { auto_play: true, color: '000000', show_artwork: true, show_comments: false, show_playcount: false, show_teaser: false, visual: false };
   const slots = [
-    { iframe: document.getElementById('sc-widget-a'), widget: null, url: null, ready: false, loadToken: 0, readyCallbacks: [] },
-    { iframe: document.getElementById('sc-widget-b'), widget: null, url: null, ready: false, loadToken: 0, readyCallbacks: [] }
+    { iframe: document.getElementById('sc-widget-a'), widget: null, url: null, ready: false, loadToken: 0, readyCallbacks: [], lastProgressAt: 0 },
+    { iframe: document.getElementById('sc-widget-b'), widget: null, url: null, ready: false, loadToken: 0, readyCallbacks: [], lastProgressAt: 0 }
   ];
   let activeSlot = null, currentLi = null, advancing = false, preloadTimer = null, advanceTimer = null;
   let collections = {}, collectionsReady = false;
@@ -514,6 +514,15 @@ export function renderPage(mixes, songs, collections = {}) {
           activate(prepared, nextLink.closest('li'), true);
         }
       });
+      if (!prepared.ready) {
+        // A preload whose ready signal never arrives would hang here in
+        // silence; fall back to a fresh load after a grace period.
+        setTimeout(function() {
+          if (advancing && activeSlot === slot && getNextLink(currentLi) === nextLink) {
+            play(nextLink, true);
+          }
+        }, 4000);
+      }
     } else {
       play(nextLink, true);
     }
@@ -526,17 +535,30 @@ export function renderPage(mixes, songs, collections = {}) {
   function scheduleAdvance(slot) {
     clearAdvanceTimer();
     const token = slot.loadToken;
-    slot.widget.getDuration(function(dur) {
+    let lastPos = null;
+    // Poll real playback progress instead of trusting elapsed wall-clock
+    // time: when the stream stalls (buffering, throttled background tab)
+    // the position stops moving while no PAUSE event arrives, and a
+    // wall-clock timer would skip to the next track mid-song.
+    const tick = function() {
+      if (slot !== activeSlot || token !== slot.loadToken) return;
       slot.widget.getPosition(function(pos) {
         if (slot !== activeSlot || token !== slot.loadToken) return;
-        const remaining = Math.max(0, (dur || 0) - (pos || 0));
-        if (!remaining) return;
-        advanceTimer = setTimeout(function() {
-          advanceTimer = null;
-          finish(slot);
-        }, remaining + 500);
+        if (pos === lastPos) {
+          // Stalled: keep waiting so the track can resume.
+          advanceTimer = setTimeout(tick, 1000);
+          return;
+        }
+        lastPos = pos;
+        slot.lastProgressAt = Date.now();
+        slot.widget.getDuration(function(dur) {
+          if (slot !== activeSlot || token !== slot.loadToken) return;
+          if (dur && pos >= dur - 100) { finish(slot); return; }
+          advanceTimer = setTimeout(tick, 1000);
+        });
       });
-    });
+    };
+    advanceTimer = setTimeout(tick, 1000);
   }
 
   function markReady(slot, token) {
@@ -569,7 +591,9 @@ export function renderPage(mixes, songs, collections = {}) {
       finish(slot);
     });
     slot.widget.bind(SC.Widget.Events.PLAY_PROGRESS, function(e) {
-      if (slot === activeSlot && !advancing && e && e.relativePosition >= 0.999) finish(slot);
+      if (slot !== activeSlot) return;
+      slot.lastProgressAt = Date.now();
+      if (!advancing && e && e.relativePosition >= 0.999) finish(slot);
     });
   }
 
@@ -578,6 +602,7 @@ export function renderPage(mixes, songs, collections = {}) {
     slot.url = url;
     slot.ready = false;
     slot.readyCallbacks = [];
+    slot.lastProgressAt = Date.now();
 
     if (!slot.widget) {
       slot.iframe.src = widgetUrl(url, autoPlay);
@@ -653,6 +678,19 @@ export function renderPage(mixes, songs, collections = {}) {
     prepareNext();
     updateTopHeight();
   }
+
+  // A stalled stream does not always resume on its own; a seek back to the
+  // current position kicks the widget into rebuffering. Only nudge while the
+  // advance watchdog is running, i.e. the widget is supposed to be playing
+  // (a user pause clears it), and only when progress actually stopped.
+  document.addEventListener('visibilitychange', function() {
+    if (document.hidden || !activeSlot || !activeSlot.widget) return;
+    if (advanceTimer && Date.now() - activeSlot.lastProgressAt > 5000) {
+      activeSlot.widget.getPosition(function(pos) {
+        if (activeSlot && activeSlot.widget) activeSlot.widget.seekTo(Math.max(0, pos - 250));
+      });
+    }
+  });
 
   function nearestVisibleGroup(el) {
     if (el.offsetHeight > 0) return el;
